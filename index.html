@@ -4,14 +4,31 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ТХ 26-3 | Студенческий портал</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("tx_portal_theme");
+        var theme = saved || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand" onclick="navigate('home')">
-        <span class="brand-badge">ТХ 26-3</span>
-        <span>Студенческий портал</span>
+        <span class="emblem-wrap">
+          <img src="/static/spmi-emblem.png" alt="Герб Санкт-Петербургского горного университета" class="emblem-img" />
+        </span>
+        <span class="brand-text">
+          <span><span class="brand-badge">ТХ 26-3</span> Студенческий портал</span>
+          <span class="brand-sub">Санкт-Петербургский горный университет</span>
+        </span>
       </div>
       <nav class="nav" id="topNav">
         <button data-page="home" class="active">Главная</button>
@@ -23,13 +40,26 @@
         <button data-page="members">Участники</button>
       </nav>
       <div class="topbar-right">
-        <button class="search-btn" onclick="openSearchModal()" title="Поиск по сайту">🔍</button>
+        <button class="icon-btn" id="themeBtn" onclick="toggleTheme()" title="Переключить тему">🌙</button>
+        <button class="icon-btn" onclick="openSearchModal()" title="Поиск по сайту">🔍</button>
         <button class="user-btn primary" id="authBtn" onclick="openAuthModal()">Войти</button>
       </div>
     </div>
   </header>
 
   <main class="container" id="app"></main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <div class="footer-brand">
+        <span class="emblem-wrap footer-emblem">
+          <img src="/static/spmi-emblem.png" alt="Герб СПбГУ (Горный университет)" class="emblem-img" />
+        </span>
+        <span>Санкт-Петербургский горный университет императрицы Екатерины II · Группа ТХ 26-3</span>
+      </div>
+      <div class="card-meta">Студенческий портал · 2026–2027 учебный год</div>
+    </div>
+  </footer>
 
   <nav class="bottom-nav" id="bottomNav">
     <button data-page="home" class="active"><span class="ico">🏠</span><span>Главная</span></button>

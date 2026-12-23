@@ -71,6 +71,25 @@ async function api(url, opts = {}) {
   return data;
 }
 
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  try { localStorage.setItem("tx_portal_theme", theme); } catch {}
+  updateThemeBtn();
+}
+
+function updateThemeBtn() {
+  const btn = document.getElementById("themeBtn");
+  if (!btn) return;
+  const cur = document.documentElement.getAttribute("data-theme") || "light";
+  btn.textContent = cur === "dark" ? "☀️" : "🌙";
+  btn.title = cur === "dark" ? "Включить светлую тему" : "Включить тёмную тему";
+}
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme") || "light";
+  applyTheme(cur === "dark" ? "light" : "dark");
+}
+
 function updateAuthBtn() {
   const btn = document.getElementById("authBtn");
   if (state.user) {
@@ -110,6 +129,15 @@ function openAuthModal(tab = "login") {
     <div class="modal-head">
       <h3>${tab === "login" ? "Вход на портал" : "Регистрация участника"}</h3>
       <button class="close-x" onclick="closeModal()">×</button>
+    </div>
+    <div class="auth-emblem">
+      <span class="emblem-wrap">
+        <img src="/static/spmi-emblem.png" alt="Герб Санкт-Петербургского горного университета" class="emblem-img" />
+      </span>
+      <div>
+        <div style="font-weight:700;font-size:14px">ТХ 26-3 | Студенческий портал</div>
+        <div class="card-meta">Санкт-Петербургский горный университет</div>
+      </div>
     </div>
     <div class="seg" style="margin-bottom:14px;width:100%">
       <button style="flex:1" class="${tab==='login'?'active':''}" onclick="openAuthModal('login')">Вход</button>
@@ -211,7 +239,7 @@ async function renderHome(el) {
     <section class="hero">
       <div class="hero-top">
         <span class="hero-group">ТХ 26-3</span>
-        <span class="pill pill-emerald">Учебный портал</span>
+        <span class="pill pill-hero">Учебный портал</span>
       </div>
       <h1>Добро пожаловать!</h1>
       <div class="hero-sub">Всё необходимое для учёбы в одном месте — расписание, домашние задания, файлы и объявления старосты.</div>
@@ -760,6 +788,7 @@ async function runSearch(q) {
     state.currentWeek = me.current_week;
     state.schWeekFilter = me.current_week;
   } catch {}
+  updateThemeBtn();
   updateAuthBtn();
   render();
 })();
