@@ -13,16 +13,36 @@ if IS_POSTGRES:
     import psycopg2.extras
 
 
+class _HybridRow(dict):
+    """Поддерживает доступ и по имени (row['col']), и по индексу (row[0]), как sqlite3.Row."""
+    def __init__(self, data):
+        super().__init__(data)
+        self._values = list(data.values())
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+def _wrap_row(row):
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return _HybridRow(row)
+    return row
+
+
 class _PgCursorWrapper:
     def __init__(self, cur, lastrowid=None):
         self._cur = cur
         self.lastrowid = lastrowid
 
     def fetchone(self):
-        return self._cur.fetchone()
+        return _wrap_row(self._cur.fetchone())
 
     def fetchall(self):
-        return self._cur.fetchall()
+        return [_wrap_row(r) for r in self._cur.fetchall()]
 
 
 class _PgConnWrapper:
