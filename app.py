@@ -1,0 +1,864 @@
+import os
+import sqlite3
+import uuid
+import shutil
+from datetime import datetime, timedelta
+from functools import wraps
+
+from flask import Flask, request, jsonify, send_from_directory, session, abort
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "portal.db")
+UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(STATIC_DIR, exist_ok=True)
+
+ALLOWED_EXTENSIONS = {
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "txt", "md", "csv", "rtf", "odt", "ods", "odp",
+    "jpg", "jpeg", "png", "gif", "webp", "svg",
+    "zip", "rar", "7z"
+}
+MAX_CONTENT_LENGTH = 25 * 1024 * 1024  # 25 MB
+INVITE_CODE = os.environ.get("TX_INVITE_CODE", "TX263")
+
+app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
+app.secret_key = os.environ.get("TX_SECRET_KEY", "tx-26-3-portal-secret-change-in-prod-2026")
+app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
+
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def allowed_file(filename):
+    if "." not in filename:
+        return False
+    ext = filename.rsplit(".", 1)[1].lower()
+    return ext in ALLOWED_EXTENSIONS
+
+
+def current_user():
+    uid = session.get("user_id")
+    if not uid:
+        return None
+    conn = get_db()
+    row = conn.execute(
+        "SELECT id, username, full_name, role, status, created_at FROM users WHERE id = ?",
+        (uid,)
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def login_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        u = current_user()
+        if not u:
+            return jsonify({"error": "Требуется авторизация"}), 401
+        return f(*args, **kwargs)
+    return wrapper
+
+
+def role_required(*roles):
+    def decorator(f):
+        @wraps(f)
+        def wrapper(*args, **kwargs):
+            u = current_user()
+            if not u:
+                return jsonify({"error": "Требуется авторизация"}), 401
+            if u["role"] not in roles:
+                return jsonify({"error": "Недостаточно прав"}), 403
+            return f(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+def add_notification(conn, title, message, ntype, entity_id=None):
+    conn.execute(
+        "INSERT INTO notifications (title, message, type, entity_id, created_at) VALUES (?, ?, ?, ?, ?)",
+        (title, message, ntype, entity_id, datetime.now().strftime("%Y-%m-%d %H:%M"))
+    )
+
+
+def save_uploaded_files(conn, entity_type, entity_id, files, user_id):
+    saved = []
+    for f in files:
+        if not f or not f.filename:
+            continue
+        orig = f.filename
+        if not allowed_file(orig):
+            continue
+        ext = orig.rsplit(".", 1)[1].lower()
+        safe_name = f"{uuid.uuid4().hex}.{ext}"
+        dest = os.path.join(UPLOAD_DIR, safe_name)
+        f.save(dest)
+        size_b = os.path.getsize(dest)
+        conn.execute(
+            """INSERT INTO attachments
+               (entity_type, entity_id, original_name, stored_name, mime_type, size_bytes, uploaded_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (entity_type, entity_id, orig, safe_name, f.mimetype or "application/octet-stream",
+             size_b, user_id, datetime.now().strftime("%Y-%m-%d %H:%M"))
+        )
+        saved.append(orig)
+    return saved
+
+
+def init_db():
+    conn = get_db()
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        full_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'student',
+        status TEXT DEFAULT 'Участник группы',
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS schedule (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        day_of_week INTEGER NOT NULL,
+        pair_num INTEGER NOT NULL,
+        time_range TEXT NOT NULL,
+        week_type TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        teacher TEXT DEFAULT '',
+        room TEXT DEFAULT '',
+        campus TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS homework (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        issue_date TEXT NOT NULL,
+        due_date TEXT DEFAULT '',
+        description TEXT DEFAULT '',
+        teacher TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'новое задание',
+        author_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (author_id) REFERENCES users(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS materials (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        category TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        author_id INTEGER NOT NULL,
+        downloads INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (author_id) REFERENCES users(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS announcements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        urgency TEXT NOT NULL DEFAULT 'normal',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        expires_at TEXT DEFAULT '',
+        author_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (author_id) REFERENCES users(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS attachments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        entity_type TEXT NOT NULL,
+        entity_id INTEGER NOT NULL,
+        original_name TEXT NOT NULL,
+        stored_name TEXT NOT NULL,
+        mime_type TEXT DEFAULT 'application/octet-stream',
+        size_bytes INTEGER DEFAULT 0,
+        uploaded_by INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notifications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        type TEXT NOT NULL,
+        entity_id INTEGER,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS comments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        entity_type TEXT NOT NULL,
+        entity_id INTEGER NOT NULL,
+        author_id INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (author_id) REFERENCES users(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    """)
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    # Seed users if empty
+    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        conn.execute(
+            "INSERT INTO users (username, password_hash, full_name, role, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ("starosta", generate_password_hash("TX263Admin!"), "Староста ТХ 26-3", "admin", "Староста / Администратор", now)
+        )
+        conn.execute(
+            "INSERT INTO users (username, password_hash, full_name, role, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ("student", generate_password_hash("TX263Student!"), "Иван Петров", "student", "Участник группы", now)
+        )
+
+    # Seed current week setting (odd = первая неделя, even = вторая неделя)
+    if not conn.execute("SELECT value FROM settings WHERE key='current_week'").fetchone():
+        conn.execute("INSERT INTO settings (key, value) VALUES ('current_week', 'odd')")
+
+    # Seed EXACT verified schedule for ТХ 26-3 from тх.pdf
+    if conn.execute("SELECT COUNT(*) FROM schedule").fetchone()[0] == 0:
+        seed_schedule = [
+            # Понедельник (1)
+            (1, 1, "8.50–10.20", "every", "Высшая математика", "Доц. Яковлева А.А.", "№536", "", ""),
+            (1, 2, "10.35–12.05", "every", "История России", "Доц. Подольский С.И.", "пр. №611", "", ""),
+            # Вторник (2)
+            (2, 3, "12.35–14.05", "every", "Иностранный язык", "Не указан в исходном файле", "пр. №312, пр. №311", "", "Две аудитории (вероятно, по подгруппам)"),
+            (2, 4, "14.15–15.45", "every", "Начертательная геометрия", "Доц. Фоломкин А.И.", "№832", "", ""),
+            (2, 5, "15.55–17.20", "odd", "Введение в информационные технологии", "Доц. Овчинникова Е.Н.", "№536", "", "I неделя (нечётная)"),
+            (2, 5, "15.55–17.20", "even", "Риторика и деловой этикет", "Доц. Бондарева О.Н.", "№536", "", "II неделя (чётная)"),
+            # Среда (3)
+            (3, 1, "8.50–10.20", "odd", "Основы экономики", "Доц. Черниговский М.З.", "пр. №626", "", "I неделя (нечётная)"),
+            (3, 1, "8.50–10.20", "even", "Введение в информ. технол.", "Вакансия 2 / Асс. Давардуст Хади", "пр. №316 / пр. №315", "", "II неделя (чётная)"),
+            (3, 2, "10.35–12.05", "odd", "Риторика и деловой этикет", "Доц. Бойко Ж.В.", "пр. №613", "", "I неделя (нечётная)"),
+            (3, 2, "10.35–12.05", "even", "Основы экономики", "Доц. Черниговский М.З.", "пр. №627", "", "II неделя (чётная)"),
+            (3, 3, "12.35–14.05", "odd", "Основы российской государственности", "Доц. Вахнин Н.А.", "№824", "", "I неделя (нечётная)"),
+            (3, 3, "12.35–14.05", "even", "Концепции современного естествознания", "Проф. Бричкин В.Н.", "№824", "", "II неделя (чётная)"),
+            # Четверг (4)
+            (4, 1, "8.50–10.20", "every", "История России", "Доц. Рудник С.Н.", "№633", "", ""),
+            (4, 2, "10.35–12.05", "every", "Начертательная геометрия", "Доц. Меркулова В.А. / Доц. Исаев А.И.", "пр. №728 / пр. №727", "", ""),
+            (4, 3, "12.35–14.05", "odd", "Концепции современного естествознания", "Проф. Бричкин В.Н.", "пр. №528", "", "I неделя (нечётная)"),
+            (4, 3, "12.35–14.05", "even", "Основы российской государственности", "Асс. Ярочкин Д.А.", "пр. №827", "", "II неделя (чётная)"),
+            (4, 4, "14.15–15.45", "every", "Физическая культура и спорт", "Не указан", "Не указана", "", "Обязательная факультативная дисциплина"),
+            # Пятница (5)
+            (5, 3, "12.35–14.05", "every", "Высшая математика", "Доц. Зацепин М.А.", "пр. №516", "", ""),
+            (5, 4, "14.15–15.45", "every", "Введение в информационные технологии", "Асс. Давардуст Хади / Вакансия 2", "пр. №614 / пр. №319", "", ""),
+            (5, 5, "15.55–17.20", "every", "Основы экономики", "Доц. Никифоров А.А.", "№624", "", ""),
+        ]
+        for row in seed_schedule:
+            conn.execute(
+                """INSERT INTO schedule
+                   (day_of_week, pair_num, time_range, week_type, subject, teacher, room, campus, notes, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (*row, now)
+            )
+
+    # Seed initial announcement from starosta
+    if conn.execute("SELECT COUNT(*) FROM announcements").fetchone()[0] == 0:
+        conn.execute(
+            """INSERT INTO announcements (title, body, urgency, pinned, expires_at, author_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "Добро пожаловать на портал группы ТХ 26-3!",
+                "Здесь собрано актуальное расписание с разделением на первую (нечётную) и вторую (чётную) недели, домашние задания, учебные файлы и важные объявления.\n\nПо всем вопросам и изменениям расписания пишите старосте. Добавлять домашние задания и полезные материалы может каждый участник группы.",
+                "important", 1, "", 1, now, now
+            )
+        )
+
+    # Seed one sample material pointing to our generated PDF schedule
+    src_pdf = os.path.join(os.path.dirname(BASE_DIR), "Raspisanie_TX_26-3.pdf")
+    if conn.execute("SELECT COUNT(*) FROM materials").fetchone()[0] == 0 and os.path.exists(src_pdf):
+        cur = conn.execute(
+            """INSERT INTO materials (title, category, subject, description, author_id, downloads, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "Расписание занятий ТХ 26-3 (PDF для печати)",
+                "методические указания",
+                "Общие материалы",
+                "Актуальное расписание группы ТХ 26-3 на весенний семестр 2026–2027 учебного года. Одна страница A4.",
+                1, 0, now
+            )
+        )
+        mid = cur.lastrowid
+        stored = f"{uuid.uuid4().hex}.pdf"
+        shutil.copy2(src_pdf, os.path.join(UPLOAD_DIR, stored))
+        size_b = os.path.getsize(os.path.join(UPLOAD_DIR, stored))
+        conn.execute(
+            """INSERT INTO attachments (entity_type, entity_id, original_name, stored_name, mime_type, size_bytes, uploaded_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("material", mid, "Raspisanie_TX_26-3.pdf", stored, "application/pdf", size_b, 1, now)
+        )
+
+    conn.commit()
+    conn.close()
+
+
+# ============================================================
+# ROUTES — PAGES & STATIC ASSETS
+# ============================================================
+@app.route("/")
+def index():
+    return send_from_directory(STATIC_DIR, "index.html")
+
+
+@app.route("/download/schedule-pdf")
+def download_schedule_pdf():
+    parent = os.path.dirname(BASE_DIR)
+    return send_from_directory(parent, "Raspisanie_TX_26-3.pdf", as_attachment=True)
+
+
+@app.route("/download/schedule-xlsx")
+def download_schedule_xlsx():
+    parent = os.path.dirname(BASE_DIR)
+    return send_from_directory(parent, "Raspisanie_TX_26-3.xlsx", as_attachment=True)
+
+
+# ============================================================
+# ROUTES — AUTH
+# ============================================================
+@app.route("/api/me")
+def api_me():
+    conn = get_db()
+    cw = conn.execute("SELECT value FROM settings WHERE key='current_week'").fetchone()
+    conn.close()
+    return jsonify({
+        "user": current_user(),
+        "current_week": cw["value"] if cw else "odd",
+        "invite_required": True,
+    })
+
+
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    data = request.get_json() or {}
+    username = (data.get("username") or "").strip().lower()
+    password = data.get("password") or ""
+    conn = get_db()
+    row = conn.execute("SELECT * FROM users WHERE lower(username) = ?", (username,)).fetchone()
+    conn.close()
+    if not row or not check_password_hash(row["password_hash"], password):
+        return jsonify({"error": "Неверный логин или пароль"}), 401
+    session["user_id"] = row["id"]
+    return jsonify({"user": {
+        "id": row["id"], "username": row["username"],
+        "full_name": row["full_name"], "role": row["role"], "status": row["status"]
+    }})
+
+
+@app.route("/api/register", methods=["POST"])
+def api_register():
+    data = request.get_json() or {}
+    username = (data.get("username") or "").strip().lower()
+    password = data.get("password") or ""
+    full_name = (data.get("full_name") or "").strip()
+    invite = (data.get("invite_code") or "").strip()
+    if invite.upper() != INVITE_CODE.upper():
+        return jsonify({"error": "Неверный код приглашения группы"}), 403
+    if not username or len(username) < 3:
+        return jsonify({"error": "Логин должен быть не короче 3 символов"}), 400
+    if not password or len(password) < 6:
+        return jsonify({"error": "Пароль должен быть не короче 6 символов"}), 400
+    if not full_name:
+        return jsonify({"error": "Укажите имя и фамилию"}), 400
+    conn = get_db()
+    try:
+        cur = conn.execute(
+            "INSERT INTO users (username, password_hash, full_name, role, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (username, generate_password_hash(password), full_name, "student", "Участник группы",
+             datetime.now().strftime("%Y-%m-%d %H:%M"))
+        )
+        conn.commit()
+        uid = cur.lastrowid
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify({"error": "Такой логин уже занят"}), 409
+    conn.close()
+    session["user_id"] = uid
+    return jsonify({"user": {"id": uid, "username": username, "full_name": full_name, "role": "student", "status": "Участник группы"}})
+
+
+@app.route("/api/logout", methods=["POST"])
+def api_logout():
+    session.clear()
+    return jsonify({"ok": True})
+
+
+# ============================================================
+# ROUTES — DASHBOARD
+# ============================================================
+@app.route("/api/dashboard")
+def api_dashboard():
+    conn = get_db()
+    cw_row = conn.execute("SELECT value FROM settings WHERE key='current_week'").fetchone()
+    current_week = cw_row["value"] if cw_row else "odd"
+
+    # Next classes for today or Monday
+    wd = datetime.now().isoweekday()
+    target_day = wd if 1 <= wd <= 5 else 1
+    classes = [dict(r) for r in conn.execute(
+        """SELECT * FROM schedule
+           WHERE day_of_week = ? AND (week_type = 'every' OR week_type = ?)
+           ORDER BY pair_num ASC LIMIT 3""",
+        (target_day, current_week)
+    ).fetchall()]
+
+    anns = [dict(r) for r in conn.execute(
+        """SELECT a.*, u.full_name as author_name
+           FROM announcements a JOIN users u ON a.author_id = u.id
+           ORDER BY a.pinned DESC, a.id DESC LIMIT 3"""
+    ).fetchall()]
+
+    mats = [dict(r) for r in conn.execute(
+        """SELECT m.*, u.full_name as author_name
+           FROM materials m JOIN users u ON m.author_id = u.id
+           ORDER BY m.id DESC LIMIT 4"""
+    ).fetchall()]
+    for m in mats:
+        m["attachments"] = [dict(a) for a in conn.execute(
+            "SELECT id, original_name, size_bytes FROM attachments WHERE entity_type='material' AND entity_id=?",
+            (m["id"],)
+        ).fetchall()]
+
+    hw_count = conn.execute("SELECT COUNT(*) FROM homework").fetchone()[0]
+    mat_count = conn.execute("SELECT COUNT(*) FROM materials").fetchone()[0]
+    user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    notifs = [dict(r) for r in conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT 6").fetchall()]
+    conn.close()
+
+    return jsonify({
+        "current_week": current_week,
+        "target_day": target_day,
+        "upcoming_classes": classes,
+        "announcements": anns,
+        "materials": mats,
+        "stats": {"homework": hw_count, "materials": mat_count, "members": user_count},
+        "notifications": notifs,
+    })
+
+
+# ============================================================
+# ROUTES — SCHEDULE
+# ============================================================
+@app.route("/api/schedule")
+def api_schedule_list():
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM schedule ORDER BY day_of_week ASC, pair_num ASC, week_type ASC"
+    ).fetchall()]
+    cw = conn.execute("SELECT value FROM settings WHERE key='current_week'").fetchone()
+    conn.close()
+    return jsonify({"items": rows, "current_week": cw["value"] if cw else "odd"})
+
+
+@app.route("/api/settings/week", methods=["POST"])
+@role_required("admin", "starosta")
+def api_set_week():
+    data = request.get_json() or {}
+    w = data.get("current_week")
+    if w not in ("odd", "even"):
+        return jsonify({"error": "Неверное значение недели"}), 400
+    conn = get_db()
+    conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('current_week', ?)", (w,))
+    conn.commit()
+    conn.close()
+    return jsonify({"current_week": w})
+
+
+@app.route("/api/schedule", methods=["POST"])
+@role_required("admin", "starosta")
+def api_schedule_add():
+    d = request.get_json() or {}
+    conn = get_db()
+    cur = conn.execute(
+        """INSERT INTO schedule (day_of_week, pair_num, time_range, week_type, subject, teacher, room, campus, notes, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (int(d.get("day_of_week", 1)), int(d.get("pair_num", 1)), d.get("time_range", ""),
+         d.get("week_type", "every"), d.get("subject", ""), d.get("teacher", ""),
+         d.get("room", ""), d.get("campus", ""), d.get("notes", ""),
+         datetime.now().strftime("%Y-%m-%d %H:%M"))
+    )
+    add_notification(conn, "Изменение расписания", f"Добавлено занятие: {d.get('subject','')}", "schedule", cur.lastrowid)
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "id": cur.lastrowid})
+
+
+@app.route("/api/schedule/<int:sid>", methods=["PUT"])
+@role_required("admin", "starosta")
+def api_schedule_update(sid):
+    d = request.get_json() or {}
+    conn = get_db()
+    conn.execute(
+        """UPDATE schedule SET day_of_week=?, pair_num=?, time_range=?, week_type=?,
+           subject=?, teacher=?, room=?, campus=?, notes=?, updated_at=? WHERE id=?""",
+        (int(d.get("day_of_week", 1)), int(d.get("pair_num", 1)), d.get("time_range", ""),
+         d.get("week_type", "every"), d.get("subject", ""), d.get("teacher", ""),
+         d.get("room", ""), d.get("campus", ""), d.get("notes", ""),
+         datetime.now().strftime("%Y-%m-%d %H:%M"), sid)
+    )
+    add_notification(conn, "Изменение расписания", f"Обновлено занятие: {d.get('subject','')}", "schedule", sid)
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/schedule/<int:sid>", methods=["DELETE"])
+@role_required("admin", "starosta")
+def api_schedule_delete(sid):
+    conn = get_db()
+    conn.execute("DELETE FROM schedule WHERE id=?", (sid,))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+# ============================================================
+# ROUTES — HOMEWORK
+# ============================================================
+@app.route("/api/homework")
+def api_homework_list():
+    subject = (request.args.get("subject") or "").strip()
+    status = (request.args.get("status") or "").strip()
+    q = (request.args.get("q") or "").strip().lower()
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(
+        """SELECT h.*, u.full_name as author_name
+           FROM homework h JOIN users u ON h.author_id = u.id
+           ORDER BY h.id DESC"""
+    ).fetchall()]
+    for h in rows:
+        h["attachments"] = [dict(a) for a in conn.execute(
+            "SELECT id, original_name, size_bytes, mime_type FROM attachments WHERE entity_type='homework' AND entity_id=?",
+            (h["id"],)
+        ).fetchall()]
+        h["comments"] = [dict(c) for c in conn.execute(
+            """SELECT c.id, c.body, c.created_at, u.full_name as author_name
+               FROM comments c JOIN users u ON c.author_id = u.id
+               WHERE c.entity_type='homework' AND c.entity_id=? ORDER BY c.id ASC""",
+            (h["id"],)
+        ).fetchall()]
+    conn.close()
+    if subject:
+        rows = [r for r in rows if r["subject"].lower() == subject.lower()]
+    if status:
+        rows = [r for r in rows if r["status"] == status]
+    if q:
+        rows = [r for r in rows if q in r["title"].lower() or q in r["subject"].lower() or q in r["description"].lower()]
+    return jsonify({"items": rows})
+
+
+@app.route("/api/homework", methods=["POST"])
+@login_required
+def api_homework_create():
+    u = current_user()
+    title = (request.form.get("title") or "").strip()
+    subject = (request.form.get("subject") or "").strip()
+    issue_date = (request.form.get("issue_date") or datetime.now().strftime("%Y-%m-%d")).strip()
+    due_date = (request.form.get("due_date") or "").strip()
+    description = (request.form.get("description") or "").strip()
+    teacher = (request.form.get("teacher") or "").strip()
+    status = (request.form.get("status") or "новое задание").strip()
+    if not title or not subject:
+        return jsonify({"error": "Укажите название и дисциплину"}), 400
+    conn = get_db()
+    cur = conn.execute(
+        """INSERT INTO homework (title, subject, issue_date, due_date, description, teacher, status, author_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (title, subject, issue_date, due_date, description, teacher, status, u["id"],
+         datetime.now().strftime("%Y-%m-%d %H:%M"))
+    )
+    hid = cur.lastrowid
+    save_uploaded_files(conn, "homework", hid, request.files.getlist("files"), u["id"])
+    add_notification(conn, "Новое домашнее задание", f"{subject}: {title}", "homework", hid)
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "id": hid})
+
+
+@app.route("/api/homework/<int:hid>", methods=["DELETE"])
+@login_required
+def api_homework_delete(hid):
+    u = current_user()
+    conn = get_db()
+    row = conn.execute("SELECT author_id FROM homework WHERE id=?", (hid,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "Не найдено"}), 404
+    if row["author_id"] != u["id"] and u["role"] not in ("admin", "starosta"):
+        conn.close()
+        return jsonify({"error": "Недостаточно прав"}), 403
+    conn.execute("DELETE FROM homework WHERE id=?", (hid,))
+    conn.execute("DELETE FROM attachments WHERE entity_type='homework' AND entity_id=?", (hid,))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/homework/<int:hid>/status", methods=["POST"])
+@login_required
+def api_homework_status(hid):
+    d = request.get_json() or {}
+    st = d.get("status", "новое задание")
+    conn = get_db()
+    conn.execute("UPDATE homework SET status=? WHERE id=?", (st, hid))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+# ============================================================
+# ROUTES — MATERIALS
+# ============================================================
+@app.route("/api/materials")
+def api_materials_list():
+    category = (request.args.get("category") or "").strip()
+    q = (request.args.get("q") or "").strip().lower()
+    sort = (request.args.get("sort") or "date").strip()
+    order_sql = {
+        "date": "m.id DESC",
+        "title": "m.title ASC",
+        "subject": "m.subject ASC",
+        "downloads": "m.downloads DESC",
+    }.get(sort, "m.id DESC")
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(
+        f"""SELECT m.*, u.full_name as author_name
+            FROM materials m JOIN users u ON m.author_id = u.id
+            ORDER BY {order_sql}"""
+    ).fetchall()]
+    for m in rows:
+        m["attachments"] = [dict(a) for a in conn.execute(
+            "SELECT id, original_name, size_bytes, mime_type FROM attachments WHERE entity_type='material' AND entity_id=?",
+            (m["id"],)
+        ).fetchall()]
+    conn.close()
+    if category:
+        rows = [r for r in rows if r["category"].lower() == category.lower()]
+    if q:
+        rows = [r for r in rows if q in r["title"].lower() or q in r["subject"].lower() or q in r["category"].lower() or q in r["description"].lower()]
+    return jsonify({"items": rows})
+
+
+@app.route("/api/materials", methods=["POST"])
+@login_required
+def api_materials_create():
+    u = current_user()
+    title = (request.form.get("title") or "").strip()
+    category = (request.form.get("category") or "прочее").strip()
+    subject = (request.form.get("subject") or "").strip()
+    description = (request.form.get("description") or "").strip()
+    if not title or not subject:
+        return jsonify({"error": "Укажите название и дисциплину"}), 400
+    conn = get_db()
+    cur = conn.execute(
+        """INSERT INTO materials (title, category, subject, description, author_id, downloads, created_at)
+           VALUES (?, ?, ?, ?, ?, 0, ?)""",
+        (title, category, subject, description, u["id"], datetime.now().strftime("%Y-%m-%d %H:%M"))
+    )
+    mid = cur.lastrowid
+    save_uploaded_files(conn, "material", mid, request.files.getlist("files"), u["id"])
+    add_notification(conn, "Новый учебный материал", f"{subject}: {title}", "material", mid)
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "id": mid})
+
+
+@app.route("/api/materials/<int:mid>", methods=["DELETE"])
+@login_required
+def api_materials_delete(mid):
+    u = current_user()
+    conn = get_db()
+    row = conn.execute("SELECT author_id FROM materials WHERE id=?", (mid,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "Не найдено"}), 404
+    if row["author_id"] != u["id"] and u["role"] not in ("admin", "starosta"):
+        conn.close()
+        return jsonify({"error": "Недостаточно прав"}), 403
+    conn.execute("DELETE FROM materials WHERE id=?", (mid,))
+    conn.execute("DELETE FROM attachments WHERE entity_type='material' AND entity_id=?", (mid,))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+# ============================================================
+# ROUTES — ANNOUNCEMENTS (СТАРОСТА)
+# ============================================================
+@app.route("/api/announcements")
+def api_announcements_list():
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(
+        """SELECT a.*, u.full_name as author_name
+           FROM announcements a JOIN users u ON a.author_id = u.id
+           ORDER BY a.pinned DESC, a.id DESC"""
+    ).fetchall()]
+    for a in rows:
+        a["attachments"] = [dict(at) for at in conn.execute(
+            "SELECT id, original_name, size_bytes FROM attachments WHERE entity_type='announcement' AND entity_id=?",
+            (a["id"],)
+        ).fetchall()]
+    conn.close()
+    return jsonify({"items": rows})
+
+
+@app.route("/api/announcements", methods=["POST"])
+@role_required("admin", "starosta")
+def api_announcements_create():
+    u = current_user()
+    title = (request.form.get("title") or "").strip()
+    body = (request.form.get("body") or "").strip()
+    urgency = (request.form.get("urgency") or "normal").strip()
+    pinned = 1 if request.form.get("pinned") in ("1", "true", "on") else 0
+    expires_at = (request.form.get("expires_at") or "").strip()
+    if not title or not body:
+        return jsonify({"error": "Заполните заголовок и текст объявления"}), 400
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    conn = get_db()
+    cur = conn.execute(
+        """INSERT INTO announcements (title, body, urgency, pinned, expires_at, author_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (title, body, urgency, pinned, expires_at, u["id"], now, now)
+    )
+    aid = cur.lastrowid
+    save_uploaded_files(conn, "announcement", aid, request.files.getlist("files"), u["id"])
+    add_notification(conn, "Объявление от старосты", title, "announcement", aid)
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "id": aid})
+
+
+@app.route("/api/announcements/<int:aid>/pin", methods=["POST"])
+@role_required("admin", "starosta")
+def api_announcement_pin(aid):
+    conn = get_db()
+    row = conn.execute("SELECT pinned FROM announcements WHERE id=?", (aid,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "Не найдено"}), 404
+    new_val = 0 if row["pinned"] else 1
+    conn.execute("UPDATE announcements SET pinned=? WHERE id=?", (new_val, aid))
+    conn.commit()
+    conn.close()
+    return jsonify({"pinned": new_val})
+
+
+@app.route("/api/announcements/<int:aid>", methods=["DELETE"])
+@role_required("admin", "starosta")
+def api_announcement_delete(aid):
+    conn = get_db()
+    conn.execute("DELETE FROM announcements WHERE id=?", (aid,))
+    conn.execute("DELETE FROM attachments WHERE entity_type='announcement' AND entity_id=?", (aid,))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+# ============================================================
+# ROUTES — ATTACHMENTS / DOWNLOAD / COMMENTS / MEMBERS / SEARCH
+# ============================================================
+@app.route("/api/attachments/<int:att_id>/download")
+def api_attachment_download(att_id):
+    conn = get_db()
+    att = conn.execute("SELECT * FROM attachments WHERE id=?", (att_id,)).fetchone()
+    if not att:
+        conn.close()
+        abort(404)
+    if att["entity_type"] == "material":
+        conn.execute("UPDATE materials SET downloads = downloads + 1 WHERE id=?", (att["entity_id"],))
+        conn.commit()
+    conn.close()
+    return send_from_directory(UPLOAD_DIR, att["stored_name"], as_attachment=True, download_name=att["original_name"])
+
+
+@app.route("/api/comments", methods=["POST"])
+@login_required
+def api_comment_add():
+    u = current_user()
+    d = request.get_json() or {}
+    body = (d.get("body") or "").strip()
+    if not body:
+        return jsonify({"error": "Комментарий не может быть пустым"}), 400
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO comments (entity_type, entity_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)",
+        (d.get("entity_type", "homework"), int(d.get("entity_id", 0)), u["id"], body,
+         datetime.now().strftime("%Y-%m-%d %H:%M"))
+    )
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/members")
+def api_members():
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT id, username, full_name, role, status, created_at FROM users ORDER BY role ASC, full_name ASC"
+    ).fetchall()]
+    conn.close()
+    return jsonify({"items": rows})
+
+
+@app.route("/api/members/<int:uid>/role", methods=["POST"])
+@role_required("admin")
+def api_member_role(uid):
+    d = request.get_json() or {}
+    role = d.get("role")
+    if role not in ("admin", "starosta", "student"):
+        return jsonify({"error": "Неверная роль"}), 400
+    conn = get_db()
+    conn.execute("UPDATE users SET role=? WHERE id=?", (role, uid))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/search")
+def api_search():
+    q = (request.args.get("q") or "").strip().lower()
+    if not q:
+        return jsonify({"homework": [], "materials": [], "announcements": [], "schedule": []})
+    conn = get_db()
+    like = f"%{q}%"
+    hw = [dict(r) for r in conn.execute(
+        "SELECT id, title, subject, due_date, status FROM homework WHERE lower(title) LIKE ? OR lower(subject) LIKE ? OR lower(description) LIKE ? LIMIT 10",
+        (like, like, like)
+    ).fetchall()]
+    mats = [dict(r) for r in conn.execute(
+        "SELECT id, title, subject, category FROM materials WHERE lower(title) LIKE ? OR lower(subject) LIKE ? OR lower(category) LIKE ? LIMIT 10",
+        (like, like, like)
+    ).fetchall()]
+    anns = [dict(r) for r in conn.execute(
+        "SELECT id, title, urgency, created_at FROM announcements WHERE lower(title) LIKE ? OR lower(body) LIKE ? LIMIT 10",
+        (like, like)
+    ).fetchall()]
+    sch = [dict(r) for r in conn.execute(
+        "SELECT id, day_of_week, pair_num, time_range, week_type, subject, teacher, room FROM schedule WHERE lower(subject) LIKE ? OR lower(teacher) LIKE ? LIMIT 10",
+        (like, like)
+    ).fetchall()]
+    conn.close()
+    return jsonify({"homework": hw, "materials": mats, "announcements": anns, "schedule": sch})
+
+
+init_db()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
