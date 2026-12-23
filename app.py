@@ -110,19 +110,24 @@ def save_uploaded_files(conn, entity_type, entity_id, files, user_id):
         safe_name = f"{uuid.uuid4().hex}.{ext}"
         raw_bytes = f.read()
         size_b = len(raw_bytes)
+        file_hash = ""
+        try:
+            import hashlib
+            file_hash = hashlib.sha256(raw_bytes).hexdigest()
+        except Exception:
+            pass
         if supabase_storage.is_enabled():
-            supabase_storage.upload_bytes(safe_name, raw_bytes, f.mimetype or "application/octet-stream")
-            file_hash = ""
             try:
-                import hashlib
-                file_hash = hashlib.sha256(raw_bytes).hexdigest()
-            except Exception:
-                pass
+                supabase_storage.upload_bytes(safe_name, raw_bytes, f.mimetype or "application/octet-stream")
+            except Exception as e:
+                print("Supabase upload failed, falling back to local disk:", e)
+                dest = os.path.join(UPLOAD_DIR, safe_name)
+                with open(dest, "wb") as out_f:
+                    out_f.write(raw_bytes)
         else:
             dest = os.path.join(UPLOAD_DIR, safe_name)
             with open(dest, "wb") as out_f:
                 out_f.write(raw_bytes)
-            file_hash = sha256_file(dest)
         conn.execute(
             """INSERT INTO attachments
                (entity_type, entity_id, original_name, stored_name, mime_type, size_bytes, sha256, uploaded_by, created_at)
