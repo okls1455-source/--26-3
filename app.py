@@ -5,16 +5,25 @@ import shutil
 from datetime import datetime, timedelta
 from functools import wraps
 
-from flask import Flask, request, jsonify, send_from_directory, session, abort
+from flask import Flask, request, jsonify, send_from_directory, session, abort, Response
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "portal.db")
-UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
-STATIC_DIR = BASE_DIR
+import supabase_storage
 
+from migrations import run_migrations
+from backup import create_backup, list_backups, sha256_file
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("TX_DATA_DIR") or BASE_DIR
+DB_PATH = os.environ.get("TX_DB_PATH") or os.path.join(DATA_DIR, "portal.db")
+UPLOAD_DIR = os.environ.get("TX_UPLOAD_DIR") or os.path.join(DATA_DIR, "uploads")
+BACKUP_DIR = os.environ.get("TX_BACKUP_DIR") or os.path.join(DATA_DIR, "backups")
+STATIC_DIR = os.path.join(BASE_DIR, "static") if os.path.isdir(os.path.join(BASE_DIR, "static")) else BASE_DIR
+
+os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(BACKUP_DIR, exist_ok=True)
 os.makedirs(STATIC_DIR, exist_ok=True)
 
 ALLOWED_EXTENSIONS = {
@@ -99,122 +108,53 @@ def save_uploaded_files(conn, entity_type, entity_id, files, user_id):
             continue
         ext = orig.rsplit(".", 1)[1].lower()
         safe_name = f"{uuid.uuid4().hex}.{ext}"
-        dest = os.path.join(UPLOAD_DIR, safe_name)
-        f.save(dest)
-        size_b = os.path.getsize(dest)
+        raw_bytes = f.read()
+        size_b = len(raw_bytes)
+        if supabase_storage.is_enabled():
+            supabase_storage.upload_bytes(safe_name, raw_bytes, f.mimetype or "application/octet-stream")
+            file_hash = ""
+            try:
+                import hashlib
+                file_hash = hashlib.sha256(raw_bytes).hexdigest()
+            except Exception:
+                pass
+        else:
+            dest = os.path.join(UPLOAD_DIR, safe_name)
+            with open(dest, "wb") as out_f:
+                out_f.write(raw_bytes)
+            file_hash = sha256_file(dest)
         conn.execute(
             """INSERT INTO attachments
-               (entity_type, entity_id, original_name, stored_name, mime_type, size_bytes, uploaded_by, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               (entity_type, entity_id, original_name, stored_name, mime_type, size_bytes, sha256, uploaded_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (entity_type, entity_id, orig, safe_name, f.mimetype or "application/octet-stream",
-             size_b, user_id, datetime.now().strftime("%Y-%m-%d %H:%M"))
+             size_b, file_hash, user_id, datetime.now().strftime("%Y-%m-%d %H:%M"))
         )
         saved.append(orig)
     return saved
 
 
+def safe_delete_attachments(conn, entity_type, entity_id):
+    """Удаляет записи вложений и удаляет физический файл только если он больше нигде не используется."""
+    rows = conn.execute(
+        "SELECT id, stored_name FROM attachments WHERE entity_type=? AND entity_id=?",
+        (entity_type, entity_id)
+    ).fetchall()
+    conn.execute("DELETE FROM attachments WHERE entity_type=? AND entity_id=?", (entity_type, entity_id))
+    for r in rows:
+        refs = conn.execute("SELECT COUNT(*) FROM attachments WHERE stored_name=?", (r["stored_name"],)).fetchone()[0]
+        if refs == 0:
+            fp = os.path.join(UPLOAD_DIR, r["stored_name"])
+            if os.path.isfile(fp):
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+
+
 def init_db():
     conn = get_db()
-    conn.executescript("""
-    CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT UNIQUE NOT NULL,
-        password_hash TEXT NOT NULL,
-        full_name TEXT NOT NULL,
-        role TEXT NOT NULL DEFAULT 'student',
-        status TEXT DEFAULT 'Участник группы',
-        created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS schedule (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        day_of_week INTEGER NOT NULL,
-        pair_num INTEGER NOT NULL,
-        time_range TEXT NOT NULL,
-        week_type TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        teacher TEXT DEFAULT '',
-        room TEXT DEFAULT '',
-        campus TEXT DEFAULT '',
-        notes TEXT DEFAULT '',
-        updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS homework (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        title TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        issue_date TEXT NOT NULL,
-        due_date TEXT DEFAULT '',
-        description TEXT DEFAULT '',
-        teacher TEXT DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'новое задание',
-        author_id INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        FOREIGN KEY (author_id) REFERENCES users(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS materials (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        title TEXT NOT NULL,
-        category TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        description TEXT DEFAULT '',
-        author_id INTEGER NOT NULL,
-        downloads INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        FOREIGN KEY (author_id) REFERENCES users(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS announcements (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        title TEXT NOT NULL,
-        body TEXT NOT NULL,
-        urgency TEXT NOT NULL DEFAULT 'normal',
-        pinned INTEGER NOT NULL DEFAULT 0,
-        expires_at TEXT DEFAULT '',
-        author_id INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY (author_id) REFERENCES users(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS attachments (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        entity_type TEXT NOT NULL,
-        entity_id INTEGER NOT NULL,
-        original_name TEXT NOT NULL,
-        stored_name TEXT NOT NULL,
-        mime_type TEXT DEFAULT 'application/octet-stream',
-        size_bytes INTEGER DEFAULT 0,
-        uploaded_by INTEGER NOT NULL,
-        created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS notifications (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        title TEXT NOT NULL,
-        message TEXT NOT NULL,
-        type TEXT NOT NULL,
-        entity_id INTEGER,
-        created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS comments (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        entity_type TEXT NOT NULL,
-        entity_id INTEGER NOT NULL,
-        author_id INTEGER NOT NULL,
-        body TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        FOREIGN KEY (author_id) REFERENCES users(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS settings (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-    );
-    """)
+    run_migrations(conn)
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -785,6 +725,16 @@ def api_attachment_download(att_id):
         conn.execute("UPDATE materials SET downloads = downloads + 1 WHERE id=?", (att["entity_id"],))
         conn.commit()
     conn.close()
+    if supabase_storage.is_enabled():
+        try:
+            data = supabase_storage.download_bytes(att["stored_name"])
+            return Response(
+                data,
+                mimetype=att["mime_type"] or "application/octet-stream",
+                headers={"Content-Disposition": f'attachment; filename="{att["original_name"]}"'}
+            )
+        except Exception:
+            pass
     return send_from_directory(UPLOAD_DIR, att["stored_name"], as_attachment=True, download_name=att["original_name"])
 
 
@@ -856,6 +806,48 @@ def api_search():
     ).fetchall()]
     conn.close()
     return jsonify({"homework": hw, "materials": mats, "announcements": anns, "schedule": sch})
+
+
+# ============================================================
+# ROUTES — HEALTH & ADMIN BACKUPS (PERSISTENCE)
+# ============================================================
+@app.route("/api/health")
+def api_health():
+    conn = get_db()
+    counts = {}
+    for t in ("users", "schedule", "homework", "materials", "announcements", "attachments", "comments", "settings"):
+        counts[t] = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+    conn.close()
+    uploads_count = len([f for f in os.listdir(UPLOAD_DIR) if os.path.isfile(os.path.join(UPLOAD_DIR, f))]) if os.path.isdir(UPLOAD_DIR) else 0
+    return jsonify({
+        "status": "ok",
+        "persistent_data_dir_configured": bool(os.environ.get("TX_DATA_DIR")),
+        "data_dir": DATA_DIR,
+        "db_exists": os.path.exists(DB_PATH),
+        "db_counts": counts,
+        "uploads_count": uploads_count,
+        "backups_count": len(list_backups(BACKUP_DIR)),
+    })
+
+
+@app.route("/api/admin/backups")
+@role_required("admin", "starosta")
+def api_admin_backups():
+    return jsonify({"items": list_backups(BACKUP_DIR)})
+
+
+@app.route("/api/admin/backup", methods=["POST"])
+@role_required("admin", "starosta")
+def api_admin_backup_create():
+    res = create_backup(db_path=DB_PATH, upload_dir=UPLOAD_DIR, backup_dir=BACKUP_DIR, label="manual")
+    return jsonify({"ok": True, "filename": res["filename"], "size_bytes": res["size_bytes"], "manifest": res["manifest"]})
+
+
+@app.route("/api/admin/backups/<filename>/download")
+@role_required("admin", "starosta")
+def api_admin_backup_download(filename):
+    safe = secure_filename(filename)
+    return send_from_directory(BACKUP_DIR, safe, as_attachment=True)
 
 
 init_db()
