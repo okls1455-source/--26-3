@@ -10,6 +10,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
 import supabase_storage
+import db_adapter
 
 from migrations import run_migrations
 from backup import create_backup, list_backups, sha256_file
@@ -41,10 +42,7 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    return db_adapter.connect_db(DB_PATH)
 
 
 def allowed_file(filename):
@@ -159,7 +157,10 @@ def safe_delete_attachments(conn, entity_type, entity_id):
 
 def init_db():
     conn = get_db()
-    run_migrations(conn)
+    if db_adapter.IS_POSTGRES:
+        db_adapter.init_postgres_schema(conn)
+    else:
+        run_migrations(conn)
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -826,9 +827,11 @@ def api_health():
     uploads_count = len([f for f in os.listdir(UPLOAD_DIR) if os.path.isfile(os.path.join(UPLOAD_DIR, f))]) if os.path.isdir(UPLOAD_DIR) else 0
     return jsonify({
         "status": "ok",
-        "persistent_data_dir_configured": bool(os.environ.get("TX_DATA_DIR")),
+        "database_engine": "postgresql (supabase)" if db_adapter.IS_POSTGRES else "sqlite",
+        "supabase_storage_enabled": supabase_storage.is_enabled(),
+        "persistent_data_dir_configured": db_adapter.IS_POSTGRES or bool(os.environ.get("TX_DATA_DIR")),
         "data_dir": DATA_DIR,
-        "db_exists": os.path.exists(DB_PATH),
+        "db_exists": db_adapter.IS_POSTGRES or os.path.exists(DB_PATH),
         "db_counts": counts,
         "uploads_count": uploads_count,
         "backups_count": len(list_backups(BACKUP_DIR)),
