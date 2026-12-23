@@ -17,8 +17,11 @@ def is_enabled():
 def _headers(content_type=None):
     h = {
         "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
     }
+    # Legacy service_role JWT keys start with 'eyJ' and use Bearer auth;
+    # new sb_secret_... keys are authenticated via apikey header directly.
+    if SUPABASE_SERVICE_KEY.startswith("eyJ"):
+        h["Authorization"] = f"Bearer {SUPABASE_SERVICE_KEY}"
     if content_type:
         h["Content-Type"] = content_type
     return h
