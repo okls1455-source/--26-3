@@ -1,0 +1,29 @@
+{
+  "name": "ТХ 26-3 | Студенческий портал",
+  "short_name": "ТХ 26-3",
+  "description": "Студенческий портал группы ТХ 26-3 Санкт-Петербургского горного университета: расписание, домашние задания, файлы и объявления старосты.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0A111D",
+  "theme_color": "#003366",
+  "icons": [
+    {
+      "src": "/static/spmi-emblem.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/static/spmi-emblem.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/static/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
