@@ -40,6 +40,7 @@
         <button data-page="members">Участники</button>
       </nav>
       <div class="topbar-right">
+        <button class="icon-btn" id="notifBtn" onclick="openNotifModal()" title="Уведомления" style="position:relative">🔔<span id="notifBadge" style="display:none;position:absolute;top:-5px;right:-5px;background:#B42318;color:#fff;font-size:10px;font-weight:700;border-radius:999px;padding:1px 5px;line-height:1.2">0</span></button>
         <button class="icon-btn" id="themeBtn" onclick="toggleTheme()" title="Переключить тему">🌙</button>
         <button class="icon-btn" onclick="openSearchModal()" title="Поиск по сайту">🔍</button>
         <button class="user-btn primary" id="authBtn" onclick="openAuthModal()">Войти</button>

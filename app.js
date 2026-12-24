@@ -780,6 +780,90 @@ async function runSearch(q) {
   out.innerHTML = parts.length ? parts.join("") : `<div class="card-meta">Ничего не найдено</div>`;
 }
 
+// ============================================================
+// NOTIFICATIONS (IN-APP + BROWSER NOTIFICATIONS)
+// ============================================================
+let _lastNotifs = [];
+function _getSeenNotifId() {
+  try { return parseInt(localStorage.getItem("tx_seen_notif_id") || "0", 10); } catch { return 0; }
+}
+function _setSeenNotifId(id) {
+  try { localStorage.setItem("tx_seen_notif_id", String(id)); } catch {}
+}
+
+function updateNotifBadge(items) {
+  _lastNotifs = items || [];
+  const seen = _getSeenNotifId();
+  const unread = _lastNotifs.filter(n => n.id > seen).length;
+  const badge = document.getElementById("notifBadge");
+  if (!badge) return;
+  if (unread > 0) {
+    badge.textContent = unread > 9 ? "9+" : String(unread);
+    badge.style.display = "inline-block";
+  } else {
+    badge.style.display = "none";
+  }
+}
+
+async function pollNotifications(fireBrowserAlert = false) {
+  try {
+    const d = await api("/api/dashboard");
+    const items = d.notifications || [];
+    const prevTop = _lastNotifs.length ? _lastNotifs[0].id : 0;
+    const newTop = items.length ? items[0].id : 0;
+    if (fireBrowserAlert && prevTop > 0 && newTop > prevTop) {
+      const fresh = items.filter(n => n.id > prevTop);
+      fresh.forEach(n => {
+        toast("🔔 " + n.title + ": " + n.message);
+        if ("Notification" in window && Notification.permission === "granted") {
+          new Notification(n.title, { body: n.message, icon: "/static/spmi-emblem.png" });
+        }
+      });
+    }
+    updateNotifBadge(items);
+  } catch {}
+}
+
+function openNotifModal() {
+  const canBrowser = "Notification" in window;
+  const perm = canBrowser ? Notification.permission : "unsupported";
+  const typeIco = { announcement: "📢", homework: "📝", material: "📁", schedule: "📅" };
+  openModal(`
+    <div class="modal-head">
+      <h3>🔔 Уведомления</h3>
+      <button class="close-x" onclick="closeModal()">×</button>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      ${canBrowser && perm !== "granted" ? `<button class="btn btn-primary btn-sm" onclick="enableBrowserNotifs()">Включить уведомления браузера</button>` : ""}
+      ${perm === "granted" ? `<span class="pill pill-emerald">Уведомления браузера включены</span>` : ""}
+      <button class="btn btn-sm" onclick="markAllNotifsRead()">Прочитано</button>
+    </div>
+    ${_lastNotifs.length ? _lastNotifs.map(n => `
+      <div class="card" style="padding:10px 12px;margin-bottom:8px;cursor:pointer" onclick="closeModal();navigate('${n.type==='announcement'?'announcements':n.type==='homework'?'homework':n.type==='material'?'materials':'schedule'}')">
+        <div class="card-title" style="font-size:13.5px">${typeIco[n.type] || "🔔"} ${esc(n.title)}</div>
+        <div class="card-meta">${esc(n.message)} · ${esc(n.created_at)}</div>
+      </div>
+    `).join("") : `<div class="card-meta">Пока новых уведомлений нет.</div>`}
+  `);
+}
+
+function markAllNotifsRead() {
+  if (_lastNotifs.length) _setSeenNotifId(_lastNotifs[0].id);
+  updateNotifBadge(_lastNotifs);
+  toast("Все уведомления отмечены прочитанными");
+  closeModal();
+}
+
+async function enableBrowserNotifs() {
+  if (!("Notification" in window)) return;
+  const res = await Notification.requestPermission();
+  if (res === "granted") {
+    toast("Уведомления браузера включены!");
+    new Notification("ТХ 26-3 | Студенческий портал", { body: "Вы будете получать уведомления о новых событиях.", icon: "/static/spmi-emblem.png" });
+  }
+  openNotifModal();
+}
+
 // INIT
 (async () => {
   try {
@@ -791,4 +875,6 @@ async function runSearch(q) {
   updateThemeBtn();
   updateAuthBtn();
   render();
+  pollNotifications(false);
+  setInterval(() => pollNotifications(true), 30000);
 })();
