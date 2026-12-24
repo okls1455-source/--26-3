@@ -505,9 +505,64 @@ async function deleteSchedule(id) {
   catch (err) { toast(err.message); }
 }
 
-// 3. HOMEWORK
+// 3. HOMEWORK + DEADLINES CALENDAR
+let _calOffset = 0;
+function renderDeadlinesCalendar(hwItems, annItems) {
+  const now = new Date();
+  const view = new Date(now.getFullYear(), now.getMonth() + _calOffset, 1);
+  const year = view.getFullYear();
+  const month = view.getMonth();
+  const monthsRu = ["Январь","Февраль","Март","Апрель","Май","Июнь","Июль","Август","Сентябрь","Октябрь","Ноябрь","Декабрь"];
+  const firstWd = (view.getDay() + 6) % 7; // Mon=0
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+  const events = {};
+  (hwItems || []).forEach(h => {
+    if (!h.due_date) return;
+    (events[h.due_date] = events[h.due_date] || []).push({ type: "hw", label: h.subject + ": " + h.title });
+  });
+  (annItems || []).forEach(a => {
+    if (!a.expires_at) return;
+    (events[a.expires_at] = events[a.expires_at] || []).push({ type: "ann", label: a.title });
+  });
+
+  const cells = [];
+  for (let i = 0; i < firstWd; i++) cells.push(`<div></div>`);
+  for (let d = 1; d <= daysInMonth; d++) {
+    const key = `${year}-${String(month+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+    const evs = events[key] || [];
+    const isToday = d === now.getDate() && month === now.getMonth() && year === now.getFullYear();
+    const hasHw = evs.some(e => e.type === "hw");
+    const hasAnn = evs.some(e => e.type === "ann");
+    const bg = hasHw ? "var(--amber-bg)" : hasAnn ? "var(--blue-bg)" : isToday ? "var(--surface-2)" : "transparent";
+    const bd = isToday ? "1px solid var(--spmi-gold)" : hasHw ? "1px solid var(--spmi-gold)" : hasAnn ? "1px solid var(--spmi-navy-hover)" : "1px solid var(--border)";
+    const tip = esc(evs.map(e => e.label).join("\n"));
+    cells.push(`<div title="${tip}" style="text-align:center;padding:6px 2px;border-radius:8px;font-size:12.5px;background:${bg};border:${bd};font-weight:${isToday||evs.length?'700':'400'}">${d}${evs.length ? `<div style="font-size:9px;line-height:1;color:var(--spmi-gold)">●</div>` : ""}</div>`);
+  }
+
+  return `
+    <div class="card" style="margin-bottom:14px">
+      <div class="card-row" style="align-items:center;margin-bottom:10px">
+        <div class="card-title" style="margin:0">🗓 Календарь дедлайнов — ${monthsRu[month]} ${year}</div>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-sm" onclick="_calOffset--;render()">‹</button>
+          <button class="btn btn-sm" onclick="_calOffset=0;render()">Сегодня</button>
+          <button class="btn btn-sm" onclick="_calOffset++;render()">›</button>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:4px;font-size:11px;color:var(--muted);text-align:center;margin-bottom:4px">
+        <div>Пн</div><div>Вт</div><div>Ср</div><div>Чт</div><div>Пт</div><div>Сб</div><div>Вс</div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:4px">${cells.join("")}</div>
+    </div>
+  `;
+}
+
 async function renderHomework(el) {
-  const data = await api("/api/homework");
+  const [data, annData] = await Promise.all([
+    api("/api/homework"),
+    api("/api/announcements").catch(() => ({ items: [] }))
+  ]);
   const myDone = getMyHwDone();
   const doneCount = data.items.filter(h => myDone[h.id]).length;
   el.innerHTML = `
@@ -518,6 +573,7 @@ async function renderHomework(el) {
         <button class="btn btn-primary btn-sm" onclick="${state.user ? 'openHomeworkModal()' : 'openAuthModal()'}">+ Добавить задание</button>
       </div>
     </div>
+    ${renderDeadlinesCalendar(data.items, annData.items)}
     ${data.items.length ? data.items.map(h => `
       <div class="card" style="${myDone[h.id] ? 'opacity:0.82;border-color:rgba(46,155,89,0.45)' : ''}">
         <div class="card-row">
