@@ -935,5 +935,5 @@ async function enableBrowserNotifs() {
   updateAuthBtn();
   render();
   pollNotifications(false);
-  setInterval(() => pollNotifications(true), 30000);
+  setInterval(() => { if (!document.hidden) pollNotifications(true); }, 120000);
 })();

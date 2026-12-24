@@ -1,6 +1,6 @@
 """
-Адаптер базы данных: автоматически использует PostgreSQL (Supabase), если задана переменная DATABASE_URL,
-иначе локальный SQLite (portal.db).
+Адаптер базы данных: автоматически использует PostgreSQL (Supabase) с пулом соединений,
+если задана переменная DATABASE_URL, иначе локальный SQLite (portal.db).
 """
 import os
 import sqlite3
@@ -8,9 +8,21 @@ import sqlite3
 DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 IS_POSTGRES = DATABASE_URL.startswith("postgres://") or DATABASE_URL.startswith("postgresql://")
 
+_PG_POOL = None
 if IS_POSTGRES:
     import psycopg2
     import psycopg2.extras
+    from psycopg2.pool import ThreadedConnectionPool
+
+
+def _get_pool():
+    global _PG_POOL
+    if _PG_POOL is None:
+        url = DATABASE_URL
+        if url.startswith("postgres://"):
+            url = "postgresql://" + url[len("postgres://"):]
+        _PG_POOL = ThreadedConnectionPool(minconn=1, maxconn=6, dsn=url, sslmode="require")
+    return _PG_POOL
 
 
 class _HybridRow(dict):
@@ -46,8 +58,9 @@ class _PgCursorWrapper:
 
 
 class _PgConnWrapper:
-    def __init__(self, raw_conn):
+    def __init__(self, raw_conn, from_pool=False):
         self._conn = raw_conn
+        self._from_pool = from_pool
 
     def _adapt_sql(self, sql):
         sql = sql.replace("?", "%s")
@@ -83,16 +96,34 @@ class _PgConnWrapper:
         self._conn.commit()
 
     def close(self):
-        self._conn.close()
+        if self._from_pool and _PG_POOL is not None:
+            try:
+                self._conn.rollback()
+                _PG_POOL.putconn(self._conn)
+                return
+            except Exception:
+                pass
+        try:
+            self._conn.close()
+        except Exception:
+            pass
 
 
 def connect_db(sqlite_path):
     if IS_POSTGRES:
-        url = DATABASE_URL
-        if url.startswith("postgres://"):
-            url = "postgresql://" + url[len("postgres://"):]
-        raw = psycopg2.connect(url, sslmode="require")
-        return _PgConnWrapper(raw)
+        try:
+            pool = _get_pool()
+            raw = pool.getconn()
+            if raw.closed:
+                pool.putconn(raw, close=True)
+                raw = pool.getconn()
+            return _PgConnWrapper(raw, from_pool=True)
+        except Exception:
+            url = DATABASE_URL
+            if url.startswith("postgres://"):
+                url = "postgresql://" + url[len("postgres://"):]
+            raw = psycopg2.connect(url, sslmode="require")
+            return _PgConnWrapper(raw, from_pool=False)
     conn = sqlite3.connect(sqlite_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
