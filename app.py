@@ -40,6 +40,9 @@ app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
 app.secret_key = os.environ.get("TX_SECRET_KEY", "tx-26-3-portal-secret-change-in-prod-2026")
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 
+import speed_boost
+speed_boost.attach(app)
+
 
 def get_db():
     return db_adapter.connect_db(DB_PATH)
