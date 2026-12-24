@@ -209,6 +209,57 @@ async function logout() {
   state.user = null; updateAuthBtn(); closeModal(); toast("Вы вышли из аккаунта"); render();
 }
 
+function openPreviewModal(attId, name) {
+  const lower = (name || "").toLowerCase();
+  const isPdf = lower.endsWith(".pdf");
+  const isImg = /\.(png|jpe?g|gif|webp|svg)$/.test(lower);
+  const url = `/api/attachments/${attId}/view`;
+  openModal(`
+    <div class="modal-head">
+      <h3 style="font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:75%">${esc(name)}</h3>
+      <button class="close-x" onclick="closeModal()">×</button>
+    </div>
+    <div style="margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap">
+      <a class="btn btn-sm btn-primary" href="${url}" target="_blank" rel="noopener">↗ Открыть в новой вкладке</a>
+      <a class="btn btn-sm" href="/api/attachments/${attId}/download">⬇ Скачать</a>
+    </div>
+    ${isPdf
+      ? `<iframe src="${url}" style="width:100%;height:70vh;border:1px solid var(--border);border-radius:10px;background:#fff"></iframe>`
+      : isImg
+        ? `<img src="${url}" alt="${esc(name)}" style="max-width:100%;max-height:70vh;border-radius:10px;display:block;margin:0 auto"/>`
+        : `<div class="card-meta">Предпросмотр для этого формата недоступен — нажмите «Скачать».</div>`
+    }
+  `);
+}
+
+function renderAttChip(a) {
+  const lower = (a.original_name || "").toLowerCase();
+  const canView = lower.endsWith(".pdf") || /\.(png|jpe?g|gif|webp|svg)$/.test(lower);
+  const safeName = esc(a.original_name).replace(/'/g, "&#39;");
+  return `<span class="att-chip">
+    📎 ${esc(a.original_name)} <span class="card-meta">${fmtSize(a.size_bytes)}</span>
+    ${canView ? `<button class="btn btn-sm" style="padding:2px 7px;font-size:11.5px;margin-left:4px" onclick="openPreviewModal(${a.id}, '${safeName}')">👁 Открыть</button>` : ""}
+    <a class="btn btn-sm" style="padding:2px 7px;font-size:11.5px" href="/api/attachments/${a.id}/download">⬇</a>
+  </span>`;
+}
+
+// ============================================================
+// PERSONAL HOMEWORK CHECKLIST ("Сдано / Не сдано")
+// ============================================================
+function _hwKey() {
+  return "tx_hw_done_" + (state.user ? state.user.id : "guest");
+}
+function getMyHwDone() {
+  try { return JSON.parse(localStorage.getItem(_hwKey()) || "{}"); } catch { return {}; }
+}
+function toggleMyHwDone(hwId) {
+  const map = getMyHwDone();
+  map[hwId] = !map[hwId];
+  try { localStorage.setItem(_hwKey(), JSON.stringify(map)); } catch {}
+  toast(map[hwId] ? "✅ Отмечено как сдано" : "☐ Отметка снята");
+  render();
+}
+
 // ============================================================
 // RENDER ROUTER
 // ============================================================
@@ -457,16 +508,21 @@ async function deleteSchedule(id) {
 // 3. HOMEWORK
 async function renderHomework(el) {
   const data = await api("/api/homework");
+  const myDone = getMyHwDone();
+  const doneCount = data.items.filter(h => myDone[h.id]).length;
   el.innerHTML = `
     <div class="section-head" style="margin-top:0">
       <h2>📝 Домашние задания</h2>
-      <button class="btn btn-primary btn-sm" onclick="${state.user ? 'openHomeworkModal()' : 'openAuthModal()'}">+ Добавить задание</button>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        ${data.items.length ? `<span class="pill pill-emerald">Моё: ${doneCount} из ${data.items.length} сдано</span>` : ""}
+        <button class="btn btn-primary btn-sm" onclick="${state.user ? 'openHomeworkModal()' : 'openAuthModal()'}">+ Добавить задание</button>
+      </div>
     </div>
     ${data.items.length ? data.items.map(h => `
-      <div class="card">
+      <div class="card" style="${myDone[h.id] ? 'opacity:0.82;border-color:rgba(46,155,89,0.45)' : ''}">
         <div class="card-row">
           <div>
-            <div class="card-title">${esc(h.title)}</div>
+            <div class="card-title">${myDone[h.id] ? "✅ " : ""}${esc(h.title)}</div>
             <div class="card-meta">${esc(h.subject)}${h.teacher ? ' · ' + esc(h.teacher) : ''} · Выдано: ${esc(h.issue_date)}${h.due_date ? ' · Срок: ' + esc(h.due_date) : ''} · Автор: ${esc(h.author_name)}</div>
           </div>
           <span class="pill ${h.status==='выполнено'?'pill-emerald':h.status==='срок выполнения прошёл'?'pill-red':h.status==='срок сдачи приближается'?'pill-amber':'pill-blue'}">${esc(h.status)}</span>
@@ -474,10 +530,13 @@ async function renderHomework(el) {
         ${h.description ? `<div class="card-body">${esc(h.description)}</div>` : ""}
         ${h.attachments && h.attachments.length ? `
           <div class="att-list">
-            ${h.attachments.map(a => `<a class="att-chip" href="/api/attachments/${a.id}/download">📎 ${esc(a.original_name)} <span class="card-meta">${fmtSize(a.size_bytes)}</span></a>`).join("")}
+            ${h.attachments.map(renderAttChip).join("")}
           </div>
         ` : ""}
         <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button class="btn btn-sm ${myDone[h.id] ? 'btn-primary' : ''}" onclick="toggleMyHwDone(${h.id})">
+            ${myDone[h.id] ? '✅ Сдано' : '☐ Не сдано'}
+          </button>
           ${state.user ? `
             <select class="select" style="width:auto;padding:5px 8px;font-size:12.5px" onchange="updateHwStatus(${h.id}, this.value)">
               ${HW_STATUSES.map(st => `<option ${h.status===st?'selected':''}>${st}</option>`).join("")}
@@ -574,7 +633,7 @@ async function renderMaterials(el, cat = "", sort = "date", q = "") {
         ${m.description ? `<div class="card-body">${esc(m.description)}</div>` : ""}
         ${m.attachments && m.attachments.length ? `
           <div class="att-list">
-            ${m.attachments.map(a => `<a class="att-chip" href="/api/attachments/${a.id}/download">⬇ ${esc(a.original_name)} <span class="card-meta">${fmtSize(a.size_bytes)}</span></a>`).join("")}
+            ${m.attachments.map(renderAttChip).join("")}
           </div>
         ` : ""}
       </div>
