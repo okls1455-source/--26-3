@@ -906,6 +906,119 @@ def api_search():
 
 
 # ============================================================
+# ROUTES — POLLS (ОПРОСЫ ОТ СТАРОСТЫ)
+# ============================================================
+def _ensure_polls_tables(conn):
+    if db_adapter.IS_POSTGRES:
+        return
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS polls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            question TEXT NOT NULL,
+            options_json TEXT NOT NULL,
+            author_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS poll_votes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            poll_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            option_index INTEGER NOT NULL,
+            UNIQUE(poll_id, user_id)
+        )
+    """)
+    conn.commit()
+
+
+@app.route("/api/polls")
+def api_polls_list():
+    import json as _json
+    conn = get_db()
+    _ensure_polls_tables(conn)
+    u = current_user()
+    polls = [dict(r) for r in conn.execute(
+        "SELECT p.*, u.full_name as author_name FROM polls p JOIN users u ON p.author_id = u.id ORDER BY p.id DESC"
+    ).fetchall()]
+    for p in polls:
+        opts = _json.loads(p["options_json"])
+        votes = conn.execute("SELECT option_index, user_id FROM poll_votes WHERE poll_id=?", (p["id"],)).fetchall()
+        counts = [0] * len(opts)
+        my_vote = None
+        for v in votes:
+            idx = int(v["option_index"])
+            if 0 <= idx < len(counts):
+                counts[idx] += 1
+            if u and v["user_id"] == u["id"]:
+                my_vote = idx
+        p["options"] = opts
+        p["counts"] = counts
+        p["total_votes"] = sum(counts)
+        p["my_vote"] = my_vote
+    conn.close()
+    return jsonify({"items": polls})
+
+
+@app.route("/api/polls", methods=["POST"])
+@role_required("admin", "starosta")
+def api_polls_create():
+    import json as _json
+    d = request.get_json() or {}
+    question = (d.get("question") or "").strip()
+    options = [str(o).strip() for o in (d.get("options") or []) if str(o).strip()]
+    if not question or len(options) < 2:
+        return jsonify({"error": "Укажите вопрос и минимум 2 варианта ответа"}), 400
+    u = current_user()
+    conn = get_db()
+    _ensure_polls_tables(conn)
+    cur = conn.execute(
+        "INSERT INTO polls (question, options_json, author_id, created_at) VALUES (?, ?, ?, ?)",
+        (question, _json.dumps(options, ensure_ascii=False), u["id"], datetime.now().strftime("%Y-%m-%d %H:%M"))
+    )
+    add_notification(conn, "Новый опрос от старосты", question, "announcement", cur.lastrowid)
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "id": cur.lastrowid})
+
+
+@app.route("/api/polls/<int:pid>/vote", methods=["POST"])
+@login_required
+def api_polls_vote(pid):
+    d = request.get_json() or {}
+    idx = int(d.get("option_index", -1))
+    u = current_user()
+    conn = get_db()
+    _ensure_polls_tables(conn)
+    if db_adapter.IS_POSTGRES:
+        conn.execute(
+            "INSERT INTO poll_votes (poll_id, user_id, option_index) VALUES (?, ?, ?) "
+            "ON CONFLICT (poll_id, user_id) DO UPDATE SET option_index = EXCLUDED.option_index",
+            (pid, u["id"], idx)
+        )
+    else:
+        conn.execute(
+            "INSERT OR REPLACE INTO poll_votes (poll_id, user_id, option_index) VALUES (?, ?, ?)",
+            (pid, u["id"], idx)
+        )
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/polls/<int:pid>", methods=["DELETE"])
+@role_required("admin", "starosta")
+def api_polls_delete(pid):
+    conn = get_db()
+    _ensure_polls_tables(conn)
+    conn.execute("DELETE FROM poll_votes WHERE poll_id=?", (pid,))
+    conn.execute("DELETE FROM polls WHERE id=?", (pid,))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+# ============================================================
 # ROUTES — HEALTH & ADMIN BACKUPS (PERSISTENCE)
 # ============================================================
 @app.route("/api/health")

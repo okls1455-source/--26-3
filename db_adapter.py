@@ -242,5 +242,21 @@ def init_postgres_schema(conn):
         details TEXT DEFAULT '',
         created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS polls (
+        id SERIAL PRIMARY KEY,
+        question TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        author_id INTEGER NOT NULL REFERENCES users(id),
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS poll_votes (
+        id SERIAL PRIMARY KEY,
+        poll_id INTEGER NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        option_index INTEGER NOT NULL,
+        UNIQUE(poll_id, user_id)
+    );
     """)
     conn.commit()
